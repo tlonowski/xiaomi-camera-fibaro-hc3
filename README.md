@@ -4,7 +4,8 @@
 
 Projekt zamienia kamerę **Xiaomi Smart Camera C200** (`chuangmi.camera.046c04` i pokrewne modele `chuangmi.camera.*` bez natywnego RTSP) w szybką, lokalną czujkę ruchu dla **Fibaro Home Center 3 (HC3)** z rozpoznawaniem obiektów **YOLOv8n (ONNX)**:
 
-- **Osobna czujka człowieka (`person`) i psa (`dog`)** — psy nie zapalają światła, ale mogą raportować do własnego urządzenia w HC3.
+- **Osobna czujka człowieka (`person`) i psa (`dog`)** — psy mogą nie zapalać światła albo wyzwalać własne urządzenie w HC3.
+- **Zliczanie osób (NMS)** — wykrywanie wielu osób w strefie naraz i np. dołączanie drugiego światła przy `> 1` osobie.
 - **Filtrowanie odległości i strefy (ROI)** — ignorowanie ruchu w sąsiednich pokojach widocznych przez otwarte drzwi.
 - **Bramka ruchu (motion gate)** — nieruchome obiekty (np. płaszcz na wieszaku lub osoba siedząca nieruchomo w głębi) nie wyzwalają fałszywych alarmów.
 - **Szybkie gaszenie po wyjściu** — po wykryciu opuszczenia strefy przez osobę światło gaśnie po `10s` zamiast czekać pełny cykl `60s`.

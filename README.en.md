@@ -4,7 +4,8 @@
 
 This project turns a **Xiaomi Smart Camera C200** (`chuangmi.camera.046c04` and related `chuangmi.camera.*` models without native RTSP) into a fast, local motion sensor for **Fibaro Home Center 3 (HC3)** powered by **YOLOv8n (ONNX)** object detection:
 
-- **Separate Person & Dog sensors** — pets won't trigger hallway lights, while still reporting to their own HC3 virtual sensor.
+- **Separate Person & Dog sensors** — pets can either be ignored or trigger their own HC3 virtual sensor.
+- **Multi-person counting (NMS)** — counts people in the zone and can turn on a second light when `> 1` person is present.
 - **Distance & Zone (ROI) filtering** — ignores people visible through open doorways into adjacent rooms.
 - **Motion gate** — static objects (coats on a rack or someone sitting still in the background) do not cause repeated false triggers.
 - **Fast turn-off on exit** — when a person leaves the corridor toward an exit edge, the light turns off after `10s` instead of waiting the full `60s` timeout.

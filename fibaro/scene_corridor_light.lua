@@ -1,18 +1,29 @@
 -- Fibaro HC3 Lua Scene
--- Trigger: device 1412 (Xiaomi Person Sensor), property "value", operator "anyValue"
+-- Triggers: device 1412 (Person) or 1413 (Dog), property "value", operator "anyValue"
 
-local lightId = 475   -- Replace with your dimmer/switch ID
-local sensorId = 1412 -- Replace with your Person QuickApp ID
-local isBreached = hub.getValue(sensorId, "value")
+local primaryLightId = 416    -- Main corridor light (switch)
+local secondaryLightId = 480  -- Extra dimmer turned on when >1 person is detected
+local personId = 1412
+local dogId = 1413
 
-if isBreached then
-    local hour = tonumber(os.date("%H"))
-    local level = (hour >= 23 or hour < 6) and 25 or 99
-    hub.call(lightId, "setValue", level)
+local pVal = hub.getValue(personId, "value")
+local dVal = hub.getValue(dogId, "value")
+local pCount = tonumber(hub.getGlobalVariable("XiaomiHallPersons")) or 0
+
+if pVal or dVal then
+    hub.call(primaryLightId, "turnOn")
+    if pVal and pCount > 1 then
+        local hour = tonumber(os.date("%H"))
+        local level = (hour >= 23 or hour < 6) and 25 or 99
+        hub.call(secondaryLightId, "setValue", level)
+    end
 else
     hub.sleep(10000)
-    local nowVal, modTime = hub.getValue(sensorId, "value")
-    if (not nowVal) and (os.time() - (modTime or 0) >= 9) then
-        hub.call(lightId, "turnOff")
+    local pNow, pMod = hub.getValue(personId, "value")
+    local dNow, dMod = hub.getValue(dogId, "value")
+    local lastMod = math.max(pMod or 0, dMod or 0)
+    if (not pNow) and (not dNow) and (os.time() - lastMod >= 9) then
+        hub.call(primaryLightId, "turnOff")
+        hub.call(secondaryLightId, "turnOff")
     end
 end

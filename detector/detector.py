@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
 Local YOLOv8n (ONNX) person & dog detector reading an RTSP stream from go2rtc
-and triggering Fibaro HC3 virtual motion sensors via REST API.
+and triggering Fibaro HC3 virtual motion sensors via REST API (with NMS person counting).
 """
 import base64
+import json
 import os
 import ssl
 import subprocess
@@ -46,6 +47,7 @@ HC3_DOG_TRIGGER = f"{HC3_BASE_URL}/api/devices/{HC3_DOG_ID}/action/triggerMotion
 FPS = int(os.environ.get("FPS", "3"))
 PERSON_CONF = float(os.environ.get("PERSON_CONF", "0.45"))
 DOG_CONF = float(os.environ.get("DOG_CONF", "0.40"))
+NMS_IOU_THRESH = float(os.environ.get("NMS_IOU_THRESH", "0.45"))
 MOTION_DIFF_THRESH = float(os.environ.get("MOTION_DIFF_THRESH", "3.5"))
 DEBOUNCE_SEC = float(os.environ.get("DEBOUNCE_SEC", "3.0"))
 EXIT_ABSENCE_SEC = float(os.environ.get("EXIT_ABSENCE_SEC", "2.5"))
@@ -65,6 +67,7 @@ out_name = sess.get_outputs()[0].name
 
 ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
 last_person_trigger = 0.0
+last_sent_count = 0
 last_dog_trigger = 0.0
 last_skip_log = 0.0
 
@@ -74,10 +77,11 @@ last_person_cx = 320.0
 last_person_y2 = 500.0
 
 
-def call_hc3(url: str, label: str) -> None:
+def call_hc3(url: str, label: str, args=None) -> None:
+    payload = json.dumps({"args": args or []}).encode()
     req = urllib.request.Request(
         url,
-        data=b'{"args": []}',
+        data=payload,
         headers={
             "Authorization": f"Basic {auth}",
             "Content-Type": "application/json",
@@ -109,6 +113,33 @@ def read_exact(stream, n: int):
     return bytes(buf)
 
 
+def nms_boxes(boxes, iou_thresh: float = 0.45):
+    if not boxes:
+        return []
+    boxes = sorted(boxes, key=lambda b: -b[0])
+    keep = []
+    while boxes:
+        best = boxes.pop(0)
+        keep.append(best)
+        rem = []
+        bx1, by1, bx2, by2 = best[1], best[2], best[3], best[4]
+        barea = max(1, (bx2 - bx1) * (by2 - by1))
+        for other in boxes:
+            ix1 = max(bx1, other[1])
+            iy1 = max(by1, other[2])
+            ix2 = min(bx2, other[3])
+            iy2 = min(by2, other[4])
+            iw = max(0, ix2 - ix1)
+            ih = max(0, iy2 - iy1)
+            inter = iw * ih
+            oarea = max(1, (other[3] - other[1]) * (other[4] - other[2]))
+            iou = inter / (barea + oarea - inter)
+            if iou <= iou_thresh:
+                rem.append(other)
+        boxes = rem
+    return keep
+
+
 def check_person_zone(cx: float, w: float, h: float, y2: float):
     """Adjust these coordinates to match your camera's field of view (640x640)."""
     if y2 < 410:
@@ -130,8 +161,8 @@ def is_exit_position(cx: float, y2: float) -> bool:
 
 
 def run_stream() -> None:
-    global last_person_trigger, last_dog_trigger, person_present
-    global last_person_seen, last_person_cx, last_person_y2
+    global last_person_trigger, last_sent_count, last_dog_trigger
+    global person_present, last_person_seen, last_person_cx, last_person_y2
 
     cmd = [
         ffmpeg_exe,
@@ -172,49 +203,54 @@ def run_stream() -> None:
             blob = np.transpose(img, (2, 0, 1))[None, ...].astype(np.float32) / 255.0
             preds = sess.run([out_name], {in_name: blob})[0][0]  # (84, 8400)
 
-            # 1. Person detection (COCO class 0 -> row 4)
+            # 1. Person detection (COCO class 0 -> row 4) with NMS counting
             p_scores = preds[4, :]
             p_idxs = np.where(p_scores >= PERSON_CONF)[0]
-            person_in_zone_now = False
-            if len(p_idxs) > 0:
-                best_hit = None
-                best_skip = None
-                for i in p_idxs:
-                    cx, cy, w, h = float(preds[0, i]), float(preds[1, i]), float(preds[2, i]), float(preds[3, i])
-                    x1 = max(0, int(cx - w / 2))
-                    y1 = max(0, int(cy - h / 2))
-                    x2 = min(640, int(cx + w / 2))
-                    y2 = min(640, int(cy + h / 2))
-                    conf = float(p_scores[i])
-                    diff = float(np.mean(np.abs(gray[y1:y2, x1:x2] - prev_gray[y1:y2, x1:x2])))
+            zone_candidates = []
+            best_skip = None
+            for i in p_idxs:
+                cx, cy, w, h = float(preds[0, i]), float(preds[1, i]), float(preds[2, i]), float(preds[3, i])
+                x1 = max(0, int(cx - w / 2))
+                y1 = max(0, int(cy - h / 2))
+                x2 = min(640, int(cx + w / 2))
+                y2 = min(640, int(cy + h / 2))
+                conf = float(p_scores[i])
+                diff = float(np.mean(np.abs(gray[y1:y2, x1:x2] - prev_gray[y1:y2, x1:x2])))
+                reason = check_person_zone(cx, w, h, y2)
+                if reason is None:
+                    zone_candidates.append((conf, x1, y1, x2, y2, cx, w, h, diff))
+                else:
+                    if best_skip is None or conf > best_skip[0]:
+                        best_skip = (conf, f"{reason} conf={conf:.2f} cx={int(cx)} size={int(w)}x{int(h)} y2={int(y2)} mot={diff:.1f}")
 
-                    reason = check_person_zone(cx, w, h, y2)
-                    if reason is None:
-                        person_in_zone_now = True
-                        last_person_seen = now
-                        last_person_cx = cx
-                        last_person_y2 = y2
-                        if diff < MOTION_DIFF_THRESH:
-                            reason = f"still mot={diff:.1f}"
-
-                    if reason is None:
-                        if best_hit is None or conf > best_hit[0]:
-                            best_hit = (conf, cx, w, h, y2, diff)
-                    else:
-                        if best_skip is None or conf > best_skip[0]:
-                            best_skip = (conf, f"{reason} conf={conf:.2f} cx={int(cx)} size={int(w)}x{int(h)} y2={int(y2)} mot={diff:.1f}")
-
-                if best_hit is not None:
+            unique_persons = nms_boxes(zone_candidates, NMS_IOU_THRESH)
+            if unique_persons:
+                person_in_zone_now = True
+                last_person_seen = now
+                top = unique_persons[0]
+                last_person_cx = top[5]
+                last_person_y2 = top[4]
+                moving_persons = [b for b in unique_persons if b[8] >= MOTION_DIFF_THRESH]
+                if moving_persons:
+                    count = len(unique_persons)
                     person_present = True
-                    if now - last_person_trigger >= DEBOUNCE_SEC:
+                    count_jumped = (count > 1 and last_sent_count <= 1)
+                    if count_jumped or (now - last_person_trigger >= DEBOUNCE_SEC):
                         last_person_trigger = now
-                        conf, cx, w, h, y2, diff = best_hit
-                        call_hc3(HC3_PERSON_TRIGGER, f"PERSON conf={conf:.2f} cx={int(cx)} size={int(w)}x{int(h)} y2={int(y2)} mot={diff:.1f}")
-                elif best_skip is not None and "still" not in best_skip[1]:
+                        last_sent_count = count
+                        call_hc3(
+                            HC3_PERSON_TRIGGER,
+                            f"PERSON(x{count}) conf={top[0]:.2f} cx={int(top[5])} size={int(top[6])}x{int(top[7])} y2={int(top[4])} mot={top[8]:.1f}",
+                            args=[count],
+                        )
+            else:
+                person_in_zone_now = False
+                if best_skip is not None:
                     log_skip(best_skip[1])
 
             if person_present and not person_in_zone_now and (now - last_person_seen >= EXIT_ABSENCE_SEC):
                 person_present = False
+                last_sent_count = 0
                 if is_exit_position(last_person_cx, last_person_y2):
                     call_hc3(HC3_PERSON_CLEAR, f"EXIT cx={int(last_person_cx)} y2={int(last_person_y2)}")
 
