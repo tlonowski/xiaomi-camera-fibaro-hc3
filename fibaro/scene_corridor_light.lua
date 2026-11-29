@@ -1,5 +1,8 @@
 -- Fibaro HC3 Lua Scene
--- Triggers: device 1412 (Person) or 1413 (Dog), property "value", operator "anyValue"
+-- Triggers (operator "any"):
+--   1) device 1412 (Person), property "value", operator "anyValue"
+--   2) device 1413 (Dog), property "value", operator "anyValue"
+--   3) global-variable "XiaomiHallPersons", operator "anyValue" (needed so 1 -> 2+ triggers immediately)
 
 local primaryLightId = 416    -- Main corridor light (switch)
 local secondaryLightId = 480  -- Extra dimmer turned on when >1 person is detected
