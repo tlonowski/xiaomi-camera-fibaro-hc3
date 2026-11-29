@@ -1,0 +1,12 @@
+api:
+  listen: ":1984"
+
+rtsp:
+  listen: ":8554"
+
+streams:
+  corridor: xiaomi://YOUR_XIAOMI_ID:de@192.168.1.50?did=YOUR_DEVICE_ID&model=chuangmi.camera.046c04&subtype=1
+  living_room: xiaomi://YOUR_XIAOMI_ID:de@192.168.1.51?did=YOUR_SECOND_DEVICE_ID&model=chuangmi.camera.021a04&subtype=1
+
+xiaomi:
+  "YOUR_XIAOMI_ID": "YOUR_PASS_TOKEN_GENERATED_BY_GO2RTC_QR"

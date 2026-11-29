@@ -1,0 +1,14 @@
+# Add to [global] in /etc/samba/smb.conf for Xiaomi camera compatibility:
+#   server min protocol = NT1
+#   ntlm auth = ntlmv1-permitted
+
+[xiaomi_nas]
+   comment = Xiaomi Camera NAS
+   path = /srv/xiaomi_nas
+   browseable = yes
+   writable = yes
+   read only = no
+   valid users = xiaomi
+   force user = xiaomi
+   create mask = 0664
+   directory mask = 0775
