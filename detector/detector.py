@@ -6,6 +6,7 @@ and triggering Fibaro HC3 virtual motion sensors via REST API (with NMS person c
 import base64
 import json
 import os
+import select
 import ssl
 import subprocess
 import sys
@@ -51,6 +52,7 @@ NMS_IOU_THRESH = float(os.environ.get("NMS_IOU_THRESH", "0.45"))
 MOTION_DIFF_THRESH = float(os.environ.get("MOTION_DIFF_THRESH", "3.5"))
 DEBOUNCE_SEC = float(os.environ.get("DEBOUNCE_SEC", "3.0"))
 EXIT_ABSENCE_SEC = float(os.environ.get("EXIT_ABSENCE_SEC", "2.5"))
+FRAME_TIMEOUT_SEC = float(os.environ.get("FRAME_TIMEOUT_SEC", "12.0"))
 FRAME_BYTES = 640 * 640 * 3
 
 ctx = ssl.create_default_context()
@@ -103,10 +105,18 @@ def log_skip(msg: str) -> None:
         print(f"[{time.strftime('%H:%M:%S')}] SKIP {msg}", flush=True)
 
 
-def read_exact(stream, n: int):
+def read_exact_timeout(stream, n: int, timeout_sec: float):
+    fd = stream.fileno()
     buf = bytearray()
+    deadline = time.time() + timeout_sec
     while len(buf) < n:
-        chunk = stream.read(n - len(buf))
+        rem = deadline - time.time()
+        if rem <= 0:
+            return "TIMEOUT"
+        r, _, _ = select.select([fd], [], [], rem)
+        if not r:
+            return "TIMEOUT"
+        chunk = os.read(fd, n - len(buf))
         if not chunk:
             return None
         buf.extend(chunk)
@@ -178,13 +188,16 @@ def run_stream() -> None:
         "pipe:1",
     ]
     print(f"[{time.strftime('%H:%M:%S')}] Connecting to {RTSP_URL}...", flush=True)
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=FRAME_BYTES * 2)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
     assert proc.stdout is not None
     frames = 0
     prev_gray = None
     try:
         while True:
-            raw = read_exact(proc.stdout, FRAME_BYTES)
+            raw = read_exact_timeout(proc.stdout, FRAME_BYTES, FRAME_TIMEOUT_SEC)
+            if raw == "TIMEOUT":
+                print(f"[{time.strftime('%H:%M:%S')}] Frame read timeout ({FRAME_TIMEOUT_SEC}s), reconnecting...", flush=True)
+                break
             if raw is None:
                 err = proc.stderr.read().decode(errors="replace").strip() if proc.stderr else ""
                 print(f"[{time.strftime('%H:%M:%S')}] Stream ended (frames={frames}): {err}", flush=True)
