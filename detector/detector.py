@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import base64
+import collections
 import json
 import os
 import select
@@ -19,13 +20,19 @@ MODEL_PATH = os.environ.get("MODEL_PATH", "./yolov8s.onnx")
 HC3_BASE_URL = os.environ.get("HC3_BASE_URL", "https://192.168.1.10").rstrip("/")
 HC3_PERSON_ID = os.environ.get("HC3_PERSON_DEVICE_ID", "1412")
 HC3_DOG_ID = os.environ.get("HC3_DOG_DEVICE_ID", "1413")
+HC3_LUX_ID = os.environ.get("HC3_LUX_DEVICE_ID", "1415")
+HC3_KITCHEN_SCENE = os.environ.get("HC3_KITCHEN_SCENE_ID", "396")
+HC3_LIVING_SCENE = os.environ.get("HC3_LIVING_SCENE_ID", "397")
 HC3_PERSON_TRIGGER = f"{HC3_BASE_URL}/api/devices/{HC3_PERSON_ID}/action/triggerMotion"
 HC3_PERSON_CLEAR = f"{HC3_BASE_URL}/api/devices/{HC3_PERSON_ID}/action/clearMotion"
 HC3_DOG_TRIGGER = f"{HC3_BASE_URL}/api/devices/{HC3_DOG_ID}/action/triggerMotion"
+HC3_LUX_SET = f"{HC3_BASE_URL}/api/devices/{HC3_LUX_ID}/action/setLux"
+HC3_PREDICT_KITCHEN = f"{HC3_BASE_URL}/api/scenes/{HC3_KITCHEN_SCENE}/execute"
+HC3_PREDICT_LIVING = f"{HC3_BASE_URL}/api/scenes/{HC3_LIVING_SCENE}/execute"
 HC3_USER = os.environ.get("HC3_USER", "admin")
 HC3_PASS = os.environ.get("HC3_PASS", "CHANGE_ME")
 
-FPS = 4
+FPS = 6
 PERSON_CONF = 0.55
 DOG_CONF = 0.50
 DOG_MIN_W = 80
@@ -34,9 +41,10 @@ DOG_MIN_AREA = 4500
 DOG_MOTION_THRESH = 7.0
 NMS_IOU_THRESH = 0.40
 MOTION_DIFF_THRESH = 2.2
-FRAME_PREFILTER_MEAN = 0.9
 DEBOUNCE_SEC = 3.0
+PREDICT_DEBOUNCE_SEC = 15.0
 EXIT_ABSENCE_SEC = 2.5
+LUX_INTERVAL_SEC = 30.0
 FRAME_TIMEOUT_SEC = 12.0
 FRAME_BYTES = 640 * 640 * 3
 
@@ -59,14 +67,19 @@ multi_streak = 0
 last_dog_trigger = 0.0
 last_skip_log = 0.0
 active_until = 0.0
+last_lux_sent = 0.0
+last_lux_val = -1.0
+last_predict_kitchen = 0.0
+last_predict_living = 0.0
 
 person_present = False
 last_person_seen = 0.0
 last_person_cx = 320.0
 last_person_y2 = 420.0
+track_history = collections.deque(maxlen=12)  # (ts, cx, y2)
 
 def call_hc3(url: str, label: str, args=None):
-    payload = json.dumps({"args": args or []}).encode()
+    payload = json.dumps({"args": args or []}).encode() if args is not None else b"{}"
     req = urllib.request.Request(
         url,
         data=payload,
@@ -135,16 +148,23 @@ def nms_boxes(boxes, iou_thresh=0.40):
         boxes = rem
     return keep
 
-def check_person_zone(cx: float, w: float, h: float, y2: float):
-    # Letterbox 16:9 active image: y=140..500
-    # 1. Front door (left, behind aquarium): cx < 120, upper body visible from y2 >= 260
+def get_motion_vector(now: float, cx: float, y2: float):
+    """Return (dx, dy) compared to ~0.35-0.8s ago for the same person."""
+    for ts, pcx, py2 in track_history:
+        dt = now - ts
+        if 0.25 <= dt <= 0.90 and abs(cx - pcx) < 120:
+            return (cx - pcx, y2 - py2)
+    return (0.0, 0.0)
+
+def check_person_zone(cx: float, w: float, h: float, y2: float, dy: float = 0.0):
+    # 1. Front door (left, behind aquarium)
     if cx < 120:
         if y2 < 260:
             return f"far_left y2={int(y2)}"
         if w < 40 or h < 65:
             return f"size={int(w)}x{int(h)}"
         return None
-    # 2. Son room door (far right): cx >= 515, visible from y2 >= 320
+    # 2. Son room door (far right)
     if cx >= 515:
         if y2 < 320:
             return f"far_right y2={int(y2)}"
@@ -152,13 +172,15 @@ def check_person_zone(cx: float, w: float, h: float, y2: float):
         if w < 45 or h < min_h:
             return f"size={int(w)}x{int(h)}"
         return None
-    # 3. Kitchen doorway (center-left): ignore inside kitchen (y2 < 320)
-    if cx < 300 and y2 < 275:
-        return f"kitchen y2={int(y2)}"
-    # 4. Living room doorway (center-right): ignore inside living room before mosaic (y2 < 350)
-    if cx >= 300 and y2 < 350:
-        return f"living y2={int(y2)}"
-    # 5. Corridor floor (toilet, boiler room, center): allow
+    # 3. Kitchen doorway: allow early if walking out toward corridor (dy >= 8 at y2 >= 245)
+    if cx < 300:
+        if y2 < 245 or (y2 < 275 and dy < 8.0):
+            return f"kitchen y2={int(y2)}"
+    # 4. Living room doorway: allow early if walking out toward corridor (dy >= 8 at y2 >= 310)
+    else:
+        if y2 < 310 or (y2 < 350 and dy < 8.0):
+            return f"living y2={int(y2)}"
+    # 5. Corridor floor
     min_h = 45 if y2 >= 455 else 70
     if w < 45 or h < min_h:
         return f"size={int(w)}x{int(h)}"
@@ -169,6 +191,7 @@ def is_exit_position(cx: float, y2: float) -> bool:
 
 def run_stream():
     global last_person_trigger, last_sent_count, multi_streak, last_dog_trigger, active_until
+    global last_lux_sent, last_lux_val, last_predict_kitchen, last_predict_living
     global person_present, last_person_seen, last_person_cx, last_person_y2
     cmd = [
         ffmpeg_exe,
@@ -203,7 +226,7 @@ def run_stream():
                 break
             frames += 1
             if frames == 1:
-                print(f"[{time.strftime('%H:%M:%S')}] First frame received (yolov8s 16:9 letterbox), detection active.", flush=True)
+                print(f"[{time.strftime('%H:%M:%S')}] First frame received (yolov8s 16:9 + predict), detection active.", flush=True)
             img = np.frombuffer(raw, dtype=np.uint8).reshape(640, 640, 3)
             gray = img.mean(axis=2)
             if prev_gray is None:
@@ -211,7 +234,13 @@ def run_stream():
                 continue
 
             now = time.time()
-            # Motion pre-filter on active corridor (y=180..500): >=0.5% pixels changed by >20
+            if now - last_lux_sent >= LUX_INTERVAL_SEC:
+                lux = round(float(gray[140:500, :].mean()), 1)
+                if abs(lux - last_lux_val) >= 2.0 or (now - last_lux_sent >= 120.0):
+                    last_lux_sent = now
+                    last_lux_val = lux
+                    call_hc3(HC3_LUX_SET, f"LUX {lux}", args=[lux])
+
             motion_ratio = float(np.mean(np.abs(gray[180:500, :] - prev_gray[180:500, :]) > 20.0))
             if motion_ratio >= 0.005:
                 active_until = now + 3.5
@@ -225,8 +254,7 @@ def run_stream():
 
             p_scores = preds[4, :]
             p_idxs = np.where(p_scores >= PERSON_CONF)[0]
-            zone_candidates = []
-            best_skip = None
+            all_persons = []
             for i in p_idxs:
                 cx, cy, w, h = float(preds[0, i]), float(preds[1, i]), float(preds[2, i]), float(preds[3, i])
                 x1 = max(0, int(cx - w / 2))
@@ -235,23 +263,41 @@ def run_stream():
                 y2 = min(500, int(cy + h / 2))
                 conf = float(p_scores[i])
                 diff = float(np.mean(np.abs(gray[y1:y2, x1:x2] - prev_gray[y1:y2, x1:x2]))) if (y2 > y1 and x2 > x1) else 0.0
-                reason = check_person_zone(cx, w, h, y2)
+                all_persons.append((conf, x1, y1, x2, y2, cx, w, h, diff))
+
+            all_persons = nms_boxes(all_persons, NMS_IOU_THRESH)
+            zone_persons = []
+            best_skip = None
+            for b in all_persons:
+                conf, x1, y1, x2, y2, cx, w, h, diff = b
+                dx, dy = get_motion_vector(now, cx, y2)
+                reason = check_person_zone(cx, w, h, y2, dy)
                 if reason is None:
-                    zone_candidates.append((conf, x1, y1, x2, y2, cx, w, h, diff))
+                    zone_persons.append((b, dx, dy))
                 else:
                     if best_skip is None or conf > best_skip[0]:
                         best_skip = (conf, f"{reason} conf={conf:.2f} cx={int(cx)} size={int(w)}x{int(h)} y2={int(y2)} mot={diff:.1f}")
 
-            unique_persons = nms_boxes(zone_candidates, NMS_IOU_THRESH)
-            if unique_persons:
+            if zone_persons:
                 person_in_zone_now = True
                 last_person_seen = now
-                top = unique_persons[0]
+                top, top_dx, top_dy = zone_persons[0]
                 last_person_cx = top[5]
                 last_person_y2 = top[4]
-                moving_persons = [b for b in unique_persons if b[8] >= MOTION_DIFF_THRESH]
+                track_history.append((now, top[5], top[4]))
+
+                # Forward movement prediction: corridor -> kitchen / living room
+                if top[8] >= MOTION_DIFF_THRESH and top_dy <= -10.0:
+                    if (100 <= top[5] < 290) and (270 <= top[4] <= 365) and (now - last_predict_kitchen >= PREDICT_DEBOUNCE_SEC):
+                        last_predict_kitchen = now
+                        call_hc3(HC3_PREDICT_KITCHEN, f"PREDICT KITCHEN dy={top_dy:.1f} cx={int(top[5])} y2={int(top[4])}")
+                    elif (300 <= top[5] <= 500) and (325 <= top[4] <= 425) and (now - last_predict_living >= PREDICT_DEBOUNCE_SEC):
+                        last_predict_living = now
+                        call_hc3(HC3_PREDICT_LIVING, f"PREDICT LIVING dy={top_dy:.1f} cx={int(top[5])} y2={int(top[4])}")
+
+                moving_persons = [b for b, _, _ in zone_persons if b[8] >= MOTION_DIFF_THRESH]
                 if moving_persons:
-                    raw_count = len(unique_persons)
+                    raw_count = len(zone_persons)
                     if raw_count > 1:
                         multi_streak += 1
                     else:
@@ -264,7 +310,7 @@ def run_stream():
                         last_sent_count = count
                         call_hc3(
                             HC3_PERSON_TRIGGER,
-                            f"PERSON(x{count}) conf={top[0]:.2f} cx={int(top[5])} size={int(top[6])}x{int(top[7])} y2={int(top[4])} mot={top[8]:.1f}",
+                            f"PERSON(x{count}) conf={top[0]:.2f} cx={int(top[5])} size={int(top[6])}x{int(top[7])} y2={int(top[4])} dy={top_dy:.1f} mot={top[8]:.1f}",
                             args=[count],
                         )
             else:
@@ -277,6 +323,7 @@ def run_stream():
                 person_present = False
                 last_sent_count = 0
                 multi_streak = 0
+                track_history.clear()
                 if is_exit_position(last_person_cx, last_person_y2):
                     call_hc3(HC3_PERSON_CLEAR, f"EXIT cx={int(last_person_cx)} y2={int(last_person_y2)}")
 
