@@ -46,7 +46,7 @@ ctx.verify_mode = ssl.CERT_NONE
 auth = base64.b64encode(f"{HC3_USER}:{HC3_PASS}".encode()).decode()
 
 opts = ort.SessionOptions()
-opts.intra_op_num_threads = 2
+opts.intra_op_num_threads = 4
 opts.inter_op_num_threads = 1
 sess = ort.InferenceSession(MODEL_PATH, sess_options=opts, providers=["CPUExecutionProvider"])
 in_name = sess.get_inputs()[0].name
@@ -153,7 +153,7 @@ def check_person_zone(cx: float, w: float, h: float, y2: float):
             return f"size={int(w)}x{int(h)}"
         return None
     # 3. Kitchen doorway (center-left): ignore inside kitchen (y2 < 320)
-    if cx < 300 and y2 < 290:
+    if cx < 300 and y2 < 275:
         return f"kitchen y2={int(y2)}"
     # 4. Living room doorway (center-right): ignore inside living room before mosaic (y2 < 350)
     if cx >= 300 and y2 < 350:
