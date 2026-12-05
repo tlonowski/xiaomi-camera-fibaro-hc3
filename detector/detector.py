@@ -213,7 +213,7 @@ def run_stream():
             now = time.time()
             # Motion pre-filter on active corridor (y=180..500): >=0.5% pixels changed by >20
             motion_ratio = float(np.mean(np.abs(gray[180:500, :] - prev_gray[180:500, :]) > 20.0))
-            if motion_ratio >= 0.002:
+            if motion_ratio >= 0.005:
                 active_until = now + 3.5
 
             if now > active_until and not person_present:
