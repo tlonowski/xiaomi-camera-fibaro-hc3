@@ -33,7 +33,7 @@ DOG_MIN_H = 50
 DOG_MIN_AREA = 4500
 DOG_MOTION_THRESH = 7.0
 NMS_IOU_THRESH = 0.40
-MOTION_DIFF_THRESH = 3.5
+MOTION_DIFF_THRESH = 2.2
 FRAME_PREFILTER_MEAN = 0.9
 DEBOUNCE_SEC = 3.0
 EXIT_ABSENCE_SEC = 2.5
@@ -136,17 +136,31 @@ def nms_boxes(boxes, iou_thresh=0.40):
     return keep
 
 def check_person_zone(cx: float, w: float, h: float, y2: float):
-    # Letterbox 16:9 active image lies at y=140..500
-    if y2 < 326:
-        return f"far y2={int(y2)}"
-    if y2 >= 371:
-        min_h = 45 if y2 >= 455 else 75
-        if w < 50 or h < min_h:
+    # Letterbox 16:9 active image: y=140..500
+    # 1. Front door (left, behind aquarium): cx < 120, upper body visible from y2 >= 260
+    if cx < 120:
+        if y2 < 260:
+            return f"far_left y2={int(y2)}"
+        if w < 40 or h < 65:
             return f"size={int(w)}x{int(h)}"
         return None
-    if not (80 <= cx <= 480):
-        return f"roi cx={int(cx)}"
-    if w < 50 or h < 80:
+    # 2. Son room door (far right): cx >= 515, visible from y2 >= 320
+    if cx >= 515:
+        if y2 < 320:
+            return f"far_right y2={int(y2)}"
+        min_h = 45 if y2 >= 455 else 70
+        if w < 45 or h < min_h:
+            return f"size={int(w)}x{int(h)}"
+        return None
+    # 3. Kitchen doorway (center-left): ignore inside kitchen (y2 < 320)
+    if cx < 300 and y2 < 290:
+        return f"kitchen y2={int(y2)}"
+    # 4. Living room doorway (center-right): ignore inside living room before mosaic (y2 < 350)
+    if cx >= 300 and y2 < 350:
+        return f"living y2={int(y2)}"
+    # 5. Corridor floor (toilet, boiler room, center): allow
+    min_h = 45 if y2 >= 455 else 70
+    if w < 45 or h < min_h:
         return f"size={int(w)}x{int(h)}"
     return None
 
@@ -197,9 +211,9 @@ def run_stream():
                 continue
 
             now = time.time()
-            # Motion pre-filter on corridor region (y=250..500): >=0.8% pixels changed by >20
-            motion_ratio = float(np.mean(np.abs(gray[250:500, :] - prev_gray[250:500, :]) > 20.0))
-            if motion_ratio >= 0.008:
+            # Motion pre-filter on active corridor (y=180..500): >=0.5% pixels changed by >20
+            motion_ratio = float(np.mean(np.abs(gray[180:500, :] - prev_gray[180:500, :]) > 20.0))
+            if motion_ratio >= 0.003:
                 active_until = now + 3.5
 
             if now > active_until and not person_present:
